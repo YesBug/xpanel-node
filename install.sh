@@ -3,7 +3,7 @@ set +x
 set -euo pipefail
 umask 077
 
-version=v0.1.0
+version=v0.1.1
 release_url="https://github.com/YesBug/xpanel-node/releases/download/$version"
 service=xpanel-node.service
 config_dir=/etc/xpanel-node
@@ -54,7 +54,7 @@ esac
 case "$kernel" in xray|singbox) ;; *) die '核心请选择 xray 或 singbox。' ;; esac
 exec 9>/run/xpanel-node-install.lock
 flock -n 9 || die '另一个节点安装正在进行。'
-if systemctl is-active --quiet xboard-node.service || systemctl is-enabled --quiet xboard-node.service; then
+if systemctl is-active --quiet xboard-node.service || systemctl is-enabled --quiet xboard-node.service 2>/dev/null; then
   die '检测到旧 xboard-node 服务。请先在维护窗口迁移现有配置并停用旧服务，再执行安装。'
 fi
 
@@ -95,8 +95,9 @@ for name in "$asset" "$service"; do
   [[ "$hash" =~ ^[a-f0-9]{64}$ ]] || die "缺失或重复的校验值：$name"
   (cd "$work" && printf '%s  %s\n' "$hash" "$name" | sha256sum -c -)
 done
-chmod 755 "$work/$asset"
-reported=$("$work/$asset" -v)
+staged_binary=$(mktemp "/usr/local/bin/.xpanel-node.XXXXXX")
+install -m 0755 "$work/$asset" "$staged_binary"
+reported=$("$staged_binary" -v)
 [[ "$reported" == "xpanel-node $version (built "* ]] || die '安装包版本不符。'
 
 if [[ "$fresh" == true ]]; then
@@ -114,12 +115,10 @@ fi
 was_active=false
 was_enabled=false
 if systemctl is-active --quiet "$service"; then was_active=true; fi
-if systemctl is-enabled --quiet "$service"; then was_enabled=true; fi
+if systemctl is-enabled --quiet "$service" 2>/dev/null; then was_enabled=true; fi
 if [[ -e "$binary" ]]; then cp -pL "$binary" "$work/old-binary"; fi
 if [[ -e "$unit" ]]; then cp -pL "$unit" "$work/old-unit"; fi
-staged_binary=$(mktemp "/usr/local/bin/.xpanel-node.XXXXXX")
 staged_unit=$(mktemp "/etc/systemd/system/.xpanel-node.XXXXXX")
-install -m 0755 "$work/$asset" "$staged_binary"
 install -m 0644 "$work/$service" "$staged_unit"
 if mv -f "$staged_binary" "$binary" && mv -f "$staged_unit" "$unit" &&
    systemctl daemon-reload && systemctl enable "$service" &&

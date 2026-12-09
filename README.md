@@ -7,7 +7,7 @@
 在 XPanel 后台创建并启用托管机器，将节点绑定到这台机器。在节点 VPS 的交互终端执行以下命令。支持使用 systemd 的 Linux AMD64 和 ARM64，服务器需要 Bash、curl、SHA-256 校验工具与 flock。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/YesBug/xpanel-node/v0.1.0/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/YesBug/xpanel-node/v0.1.1/install.sh | sudo bash
 ```
 
 依次输入面板根地址、机器 ID 和 Machine Token。已有 root 权限时可省略 sudo。脚本从同一版本的 GitHub Release 下载程序和服务文件，核对 SHA-256 后启动服务并设置开机自启。默认使用 Xray。首次安装需要 sing-box 时，在命令末尾将 `sudo bash` 改为 `sudo bash -s -- --kernel singbox`。
