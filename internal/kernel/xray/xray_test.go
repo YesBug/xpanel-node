@@ -1,0 +1,326 @@
+package xray
+
+import (
+	"context"
+	"fmt"
+	hyaccount "github.com/xtls/xray-core/proxy/hysteria/account"
+	"testing"
+
+	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/cedar2025/xboard-node/internal/model"
+	appstats "github.com/xtls/xray-core/app/stats"
+	xrayCore "github.com/xtls/xray-core/core"
+	featurebandwidth "github.com/xtls/xray-core/features/bandwidth"
+	xraystats "github.com/xtls/xray-core/features/stats"
+	"golang.org/x/time/rate"
+)
+
+func newStatsManager(t *testing.T, x *Xray) xraystats.Manager {
+	t.Helper()
+	mgr, err := appstats.NewManager(appstats.WithCounterTotals(context.Background(), x.traffic.counter), &appstats.Config{})
+	if err != nil {
+		t.Fatalf("stats.NewManager() error = %v", err)
+	}
+	return mgr
+}
+
+func mustRegisterCounter(t *testing.T, mgr xraystats.Manager, name string) xraystats.Counter {
+	t.Helper()
+	counter, err := mgr.RegisterCounter(name)
+	if err != nil {
+		t.Fatalf("RegisterCounter(%q) error = %v", name, err)
+	}
+	return counter
+}
+
+func counterName(userID int, direction string) string {
+	return fmt.Sprintf("user>>>%s>>>traffic>>>%s", userEmail(userID), direction)
+}
+
+func newStatsBackedXray(t *testing.T, users []model.UserSpec, ld *LimitDispatcher) (*Xray, xraystats.Manager) {
+	t.Helper()
+	x := New(config.KernelConfig{Type: "xray"})
+	mgr := newStatsManager(t, x)
+	inst := new(xrayCore.Instance)
+	if err := inst.AddFeature(mgr); err != nil {
+		t.Fatalf("Instance.AddFeature(stats) error = %v", err)
+	}
+	x.instance = inst
+	x.limitDispatcher = ld
+	x.users = users
+	x.running.Store(true)
+	return x, mgr
+}
+
+func TestXrayGetUserTrafficUsesBuiltInStatsAndDispatcherState(t *testing.T) {
+	users := []model.UserSpec{
+		{ID: 1, UUID: "uuid-1"},
+		{ID: 2, UUID: "uuid-2"},
+	}
+
+	ld := newTestDispatcher()
+	email1 := userEmail(1)
+	email2 := userEmail(2)
+	ld.UpdateLimits(map[string]int{email1: 1, email2: 2}, nil, nil)
+	for i := 0; i < 6; i++ {
+		ld.devices.Acquire(1, "1.1.1.1", 0)
+	}
+	ld.devices.Acquire(2, "2.2.2.2", 0)
+
+	x, mgr := newStatsBackedXray(t, users, ld)
+	up1 := mustRegisterCounter(t, mgr, counterName(1, "uplink"))
+	down1 := mustRegisterCounter(t, mgr, counterName(1, "downlink"))
+	up2 := mustRegisterCounter(t, mgr, counterName(2, "uplink"))
+	down2 := mustRegisterCounter(t, mgr, counterName(2, "downlink"))
+	up1.Add(100)
+	down1.Add(200)
+	up2.Add(50)
+	down2.Add(80)
+
+	traffic, aliveIPs, connCount, err := x.GetUserTraffic(context.Background())
+	if err != nil {
+		t.Fatalf("GetUserTraffic() error = %v", err)
+	}
+	if connCount != 7 {
+		t.Fatalf("connCount = %d, want 7", connCount)
+	}
+	if got := traffic[1]; got != [2]int64{100, 200} {
+		t.Fatalf("traffic[1] = %v, want [100 200]", got)
+	}
+	if got := traffic[2]; got != [2]int64{50, 80} {
+		t.Fatalf("traffic[2] = %v, want [50 80]", got)
+	}
+	if !aliveIPs[1]["1.1.1.1"] {
+		t.Fatal("expected limited-user IP to be reported")
+	}
+	if !aliveIPs[2]["2.2.2.2"] {
+		t.Fatal("expected unlimited-user IP to be reported")
+	}
+
+	up1.Add(30)
+	down1.Add(40)
+	traffic, _, _, err = x.GetUserTraffic(context.Background())
+	if err != nil {
+		t.Fatalf("second GetUserTraffic() error = %v", err)
+	}
+	if got := traffic[1]; got != [2]int64{130, 240} {
+		t.Fatalf("traffic[1] after second poll = %v, want [130 240]", got)
+	}
+	if got := traffic[2]; got != [2]int64{50, 80} {
+		t.Fatalf("traffic[2] after second poll = %v, want [50 80]", got)
+	}
+}
+
+func TestXrayUpdateDispatcherLimitsPropagatesDeviceMetadata(t *testing.T) {
+	x := New(config.KernelConfig{Type: "xray"})
+	ld := newTestDispatcher()
+	x.limitDispatcher = ld
+
+	users := []model.UserSpec{
+		{ID: 7, UUID: "uuid-7", DeviceLimit: 2, SpeedLimit: 12},
+		{ID: 9, UUID: "uuid-9", DeviceLimit: 0, SpeedLimit: 0},
+	}
+
+	x.updateDispatcherLimits(users)
+
+	if got := ld.deviceLimits[userEmail(7)]; got != 2 {
+		t.Fatalf("deviceLimits[email] = %d, want 2", got)
+	}
+	if got := ld.deviceLimits["uuid-7"]; got != 2 {
+		t.Fatalf("deviceLimits[uuid] = %d, want 2", got)
+	}
+	if _, ok := ld.deviceLimits[userEmail(9)]; ok {
+		t.Fatal("unexpected device limit entry for unlimited user")
+	}
+}
+
+func TestXraySetSpeedLimitFuncUsesPatchedCorePath(t *testing.T) {
+	x := New(config.KernelConfig{Type: "xray"})
+	called := false
+
+	x.SetSpeedLimitFunc(func(string) *featurebandwidth.Gate {
+		called = true
+		return featurebandwidth.Local(rate.NewLimiter(rate.Limit(1), 1))
+	})
+
+	if called {
+		t.Fatal("patched xray path should not consult external speed-limit callbacks")
+	}
+
+	mu, err := toMemoryUser("vless", &model.NodeSpec{Protocol: "vless"}, model.UserSpec{ID: 1, UUID: "11111111-1111-1111-1111-111111111111", SpeedLimit: 8})
+	if err != nil {
+		t.Fatalf("toMemoryUser() error = %v", err)
+	}
+	if mu.Level != 0 {
+		t.Fatalf("MemoryUser.Level = %d, want 0", mu.Level)
+	}
+}
+
+func TestXrayCapabilities(t *testing.T) {
+	x := New(config.KernelConfig{Type: "xray"})
+	caps := x.Capabilities()
+	if !caps.PerUserSpeedLimit || !caps.DeviceLimit || !caps.BuiltInTrafficStats || !caps.AliveIPTracking {
+		t.Fatalf("unexpected positive xray capabilities: %+v", caps)
+	}
+	if caps.ForceCloseConnection || caps.ForceCloseUser {
+		t.Fatalf("unexpected force-close xray capabilities: %+v", caps)
+	}
+}
+
+func TestXrayUpdateBandwidthLimitsWritesPatchedCoreFeature(t *testing.T) {
+	inst := new(xrayCore.Instance)
+	bm := featurebandwidth.New()
+	if err := inst.AddFeature(bm); err != nil {
+		t.Fatalf("Instance.AddFeature(bandwidth) error = %v", err)
+	}
+	x := New(config.KernelConfig{Type: "xray"})
+	x.instance = inst
+	x.updateBandwidthLimits([]model.UserSpec{{ID: 1, UUID: "uuid-1", SpeedLimit: 8}})
+	lim := bm.GetUserLimiter(userEmail(1))
+	if lim == nil {
+		t.Fatal("expected patched bandwidth feature to receive user limiter")
+	}
+}
+
+func TestXrayUpdateBandwidthLimitsUsesSpeedLimitFunc(t *testing.T) {
+	inst := new(xrayCore.Instance)
+	bm := featurebandwidth.New()
+	if err := inst.AddFeature(bm); err != nil {
+		t.Fatalf("Instance.AddFeature(bandwidth) error = %v", err)
+	}
+	x := New(config.KernelConfig{Type: "xray"})
+	x.instance = inst
+	x.users = []model.UserSpec{{ID: 1, UUID: "uuid-1", SpeedLimit: 8}}
+	shared := featurebandwidth.Local(rate.NewLimiter(7, 7))
+	x.SetSpeedLimitFunc(func(uuid string) *featurebandwidth.Gate {
+		if uuid != "uuid-1" {
+			t.Fatalf("unexpected uuid: %s", uuid)
+		}
+		return shared
+	})
+	lim := bm.GetUserLimiter(userEmail(1))
+	if lim != shared {
+		t.Fatal("expected patched bandwidth feature to consume shared limiter from callback")
+	}
+}
+
+func TestXrayUpdateBandwidthLimitsFallsBackToUserSpeed(t *testing.T) {
+	inst := new(xrayCore.Instance)
+	bm := featurebandwidth.New()
+	if err := inst.AddFeature(bm); err != nil {
+		t.Fatalf("Instance.AddFeature(bandwidth) error = %v", err)
+	}
+	x := New(config.KernelConfig{Type: "xray"})
+	x.instance = inst
+	x.users = []model.UserSpec{{ID: 2, UUID: "uuid-2", SpeedLimit: 16}}
+	x.updateBandwidthLimits(nil)
+	if bm.GetUserLimiter(userEmail(2)) == nil {
+		t.Fatal("expected fallback limiter derived from user speed")
+	}
+}
+
+func TestXrayUpdateUsersLimitOnlyRefreshesDispatcherAndBandwidth(t *testing.T) {
+	x := New(config.KernelConfig{Type: "xray"})
+	ld := newTestDispatcher()
+	inst := new(xrayCore.Instance)
+	bm := featurebandwidth.New()
+	if err := inst.AddFeature(bm); err != nil {
+		t.Fatalf("Instance.AddFeature(bandwidth) error = %v", err)
+	}
+	x.instance = inst
+	x.limitDispatcher = ld
+	x.users = []model.UserSpec{{ID: 1, UUID: "uuid-1", DeviceLimit: 1, SpeedLimit: 8}}
+
+	added, removed, err := x.UpdateUsers([]model.UserSpec{{ID: 1, UUID: "uuid-1", DeviceLimit: 3, SpeedLimit: 16}})
+	if err != nil {
+		t.Fatalf("UpdateUsers() error = %v", err)
+	}
+	if added != 0 || removed != 0 {
+		t.Fatalf("UpdateUsers() counts = (%d, %d), want (0, 0)", added, removed)
+	}
+	if got := ld.deviceLimits[userEmail(1)]; got != 3 {
+		t.Fatalf("device limit after refresh = %d, want 3", got)
+	}
+	if bm.GetUserLimiter(userEmail(1)) == nil {
+		t.Fatal("expected bandwidth limiter to be refreshed for unchanged user set")
+	}
+}
+
+func TestXrayRemoveUsersStopsKernelWhenLastUserRemoved(t *testing.T) {
+	x := New(config.KernelConfig{Type: "xray"})
+	x.instance = new(xrayCore.Instance)
+	ld := newTestDispatcher()
+	x.limitDispatcher = ld
+	x.users = []model.UserSpec{{ID: 1, UUID: "uuid-1"}}
+	x.running.Store(true)
+
+	removed, err := x.RemoveUsers([]model.UserSpec{{ID: 1, UUID: "uuid-1"}})
+	if err != nil {
+		t.Fatalf("RemoveUsers() error = %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("removed = %d, want 1", removed)
+	}
+	if x.IsRunning() {
+		t.Fatal("expected xray to stop when last user is removed")
+	}
+}
+
+func TestHysteriaDynamicUserMatchesInitialAuthentication(t *testing.T) {
+	user := model.UserSpec{ID: 17, UUID: "qa-subscriber"}
+	mu, err := toMemoryUser("hysteria", &model.NodeSpec{Protocol: "hysteria", Version: 2}, user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validator := hyaccount.NewValidator()
+	if err := validator.Add(mu); err != nil {
+		t.Fatal(err)
+	}
+	if validator.Get(user.UUID) != mu || mu.Email != userEmail(user.ID) {
+		t.Fatal("incorrect dynamically installed account")
+	}
+	if err := validator.Del(mu.Email); err != nil {
+		t.Fatal(err)
+	}
+	if validator.Get(user.UUID) != nil {
+		t.Fatal("removed account still present")
+	}
+}
+
+func TestRemovedUserAndDrainingInstanceRetainTraffic(t *testing.T) {
+	x, old := newStatsBackedXray(t, []model.UserSpec{{ID: 7}}, nil)
+	up := mustRegisterCounter(t, old, counterName(7, "uplink"))
+	down := mustRegisterCounter(t, old, counterName(7, "downlink"))
+	up.Add(17)
+	x.users = nil
+	x.Stop()
+	down.Add(29)
+	check := func(want [2]int64) {
+		t.Helper()
+		got, _, _, err := x.GetUserTraffic(context.Background())
+		if err != nil || got[7] != want {
+			t.Fatalf("traffic=%v error=%v, want %v", got, err, want)
+		}
+	}
+	check([2]int64{17, 29})
+	next := newStatsManager(t, x)
+	newer := mustRegisterCounter(t, next, counterName(7, "uplink"))
+	if got := newer.Value(); got != 0 {
+		t.Fatalf("new instance starts at %d", got)
+	}
+	newer.Add(31)
+	if got := newer.Set(0); got != 31 {
+		t.Fatalf("native reset returned %d", got)
+	}
+	up.Add(11)
+	check([2]int64{59, 29})
+	check([2]int64{59, 29})
+	other := New(config.KernelConfig{})
+	mustRegisterCounter(t, newStatsManager(t, other), counterName(7, "uplink")).Add(9)
+	check([2]int64{59, 29})
+	for _, name := range []string{"inbound>>>user@7>>>traffic>>>uplink", "user>>>user@7>>>online", "user>>>other>>>traffic>>>uplink"} {
+		if x.traffic.counter(name) != nil {
+			t.Fatalf("unexpected account counter for %q", name)
+		}
+	}
+}

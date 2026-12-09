@@ -1,0 +1,77 @@
+diff --git a/proxy/hysteria/server.go b/proxy/hysteria/server.go
+--- a/proxy/hysteria/server.go
++++ b/proxy/hysteria/server.go
+@@ -85,8 +85,9 @@
+ 
+ 	var useremail string
+ 	var userlevel uint32
++	iConn := stat.TryUnwrapStatsConn(conn)
+ 	type User interface{ User() *protocol.MemoryUser }
+-	if v, ok := conn.(User); ok {
++	if v, ok := iConn.(User); ok {
+ 		inbound.User = v.User()
+ 		if inbound.User != nil {
+ 			useremail = inbound.User.Email
+@@ -94,7 +95,6 @@
+ 		}
+ 	}
+ 
+-	iConn := stat.TryUnwrapStatsConn(conn)
+ 	if _, ok := iConn.(*hysteria.InterUdpConn); ok {
+ 		r := io.Reader(conn)
+ 		b := make([]byte, MaxUDPSize)
+diff --git a/proxy/hysteria/server_identity_test.go b/proxy/hysteria/server_identity_test.go
+--- /dev/null
++++ b/proxy/hysteria/server_identity_test.go
+@@ -0,0 +1,51 @@
++package hysteria
++
++import (
++	"context"
++	"net"
++	"testing"
++
++	xnet "github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/protocol"
++	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/features/policy"
++	"github.com/xtls/xray-core/transport/internet/stat"
++)
++
++type sessionUserConn struct {
++	net.Conn
++	user *protocol.MemoryUser
++}
++
++func (c sessionUserConn) User() *protocol.MemoryUser {
++	return c.user
++}
++
++type recordingPolicy struct {
++	policy.Manager
++	level uint32
++}
++
++func (p *recordingPolicy) ForLevel(level uint32) policy.Session {
++	p.level = level
++	return policy.SessionDefault()
++}
++
++func TestStatsWrappedConnectionRetainsAuthenticatedUser(t *testing.T) {
++	left, right := net.Pipe()
++	defer left.Close()
++	defer right.Close()
++	go func() { _, _ = right.Write([]byte{0}) }() // An empty destination stops before dispatch.
++	user := &protocol.MemoryUser{Email: "member@qa.invalid", Level: 7}
++	wrapped := &stat.CounterConnection{Connection: sessionUserConn{left, user}}
++	inbound := &session.Inbound{}
++	manager := new(recordingPolicy)
++	server := &Server{policyManager: manager}
++	ctx := session.ContextWithInbound(context.Background(), inbound)
++	if err := server.Process(ctx, xnet.Network_TCP, wrapped, nil); err == nil {
++		t.Fatal("expected an error reading the empty destination")
++	}
++	if inbound.User != user || manager.level != user.Level {
++		t.Fatalf("expected authenticated member and level %d, got %v, level %d", user.Level, inbound.User, manager.level)
++	}
++}

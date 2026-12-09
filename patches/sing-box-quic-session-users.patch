@@ -1,0 +1,327 @@
+diff --git a/protocol/hysteria/inbound.go b/protocol/hysteria/inbound.go
+index 98d7cb8..8c3e1d4 100644
+--- a/protocol/hysteria/inbound.go
++++ b/protocol/hysteria/inbound.go
+@@ -25,12 +25,11 @@ func RegisterInbound(registry *inbound.Registry) {
+ 
+ type Inbound struct {
+ 	inbound.Adapter
+-	router       adapter.Router
+-	logger       log.ContextLogger
+-	listener     *listener.Listener
+-	tlsConfig    tls.ServerConfig
+-	service      *hysteria.Service[int]
+-	userNameList []string
++	router    adapter.Router
++	logger    log.ContextLogger
++	listener  *listener.Listener
++	tlsConfig tls.ServerConfig
++	service   *hysteria.Service[string]
+ }
+ 
+ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.HysteriaInboundOptions) (adapter.Inbound, error) {
+@@ -70,7 +69,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
+ 	} else {
+ 		udpTimeout = C.UDPTimeout
+ 	}
+-	service, err := hysteria.NewService[int](hysteria.ServiceOptions{
++	service, err := hysteria.NewService[string](hysteria.ServiceOptions{
+ 		Context:       ctx,
+ 		Logger:        logger,
+ 		SendBPS:       sendBps,
+@@ -90,23 +89,10 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	userList := make([]int, 0, len(options.Users))
+-	userNameList := make([]string, 0, len(options.Users))
+-	userPasswordList := make([]string, 0, len(options.Users))
+-	for index, user := range options.Users {
+-		userList = append(userList, index)
+-		userNameList = append(userNameList, user.Name)
+-		var password string
+-		if user.AuthString != "" {
+-			password = user.AuthString
+-		} else {
+-			password = string(user.Auth)
+-		}
+-		userPasswordList = append(userPasswordList, password)
+-	}
+-	service.UpdateUsers(userList, userPasswordList)
+ 	inbound.service = service
+-	inbound.userNameList = userNameList
++	if err := inbound.UpdateUsers(options.Users); err != nil {
++		return nil, err
++	}
+ 	return inbound, nil
+ }
+ 
+@@ -122,8 +108,7 @@ func (h *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, source M.S
+ 	metadata.Source = source
+ 	metadata.Destination = destination
+ 	h.logger.InfoContext(ctx, "inbound connection from ", metadata.Source)
+-	userID, _ := auth.UserFromContext[int](ctx)
+-	if userName := h.userNameList[userID]; userName != "" {
++	if userName, _ := auth.UserFromContext[string](ctx); userName != "" {
+ 		metadata.User = userName
+ 		h.logger.InfoContext(ctx, "[", userName, "] inbound connection to ", metadata.Destination)
+ 	} else {
+@@ -144,8 +129,7 @@ func (h *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn,
+ 	metadata.Source = source
+ 	metadata.Destination = destination
+ 	h.logger.InfoContext(ctx, "inbound packet connection from ", metadata.Source)
+-	userID, _ := auth.UserFromContext[int](ctx)
+-	if userName := h.userNameList[userID]; userName != "" {
++	if userName, _ := auth.UserFromContext[string](ctx); userName != "" {
+ 		metadata.User = userName
+ 		h.logger.InfoContext(ctx, "[", userName, "] inbound packet connection to ", metadata.Destination)
+ 	} else {
+diff --git a/protocol/hysteria/user.go b/protocol/hysteria/user.go
+new file mode 100644
+index 0000000..ed741f9
+--- /dev/null
++++ b/protocol/hysteria/user.go
+@@ -0,0 +1,18 @@
++package hysteria
++
++import "github.com/sagernet/sing-box/option"
++
++func (h *Inbound) UpdateUsers(users []option.HysteriaUser) error {
++	names := make([]string, 0, len(users))
++	passwords := make([]string, 0, len(users))
++	for _, user := range users {
++		password := user.AuthString
++		if password == "" {
++			password = string(user.Auth)
++		}
++		names = append(names, user.Name)
++		passwords = append(passwords, password)
++	}
++	h.service.UpdateUsers(names, passwords)
++	return nil
++}
+diff --git a/protocol/hysteria2/inbound.go b/protocol/hysteria2/inbound.go
+index bb59807..9823ffb 100644
+--- a/protocol/hysteria2/inbound.go
++++ b/protocol/hysteria2/inbound.go
+@@ -30,12 +30,11 @@ func RegisterInbound(registry *inbound.Registry) {
+ 
+ type Inbound struct {
+ 	inbound.Adapter
+-	router       adapter.Router
+-	logger       log.ContextLogger
+-	listener     *listener.Listener
+-	tlsConfig    tls.ServerConfig
+-	service      *hysteria2.Service[int]
+-	userNameList []string
++	router    adapter.Router
++	logger    log.ContextLogger
++	listener  *listener.Listener
++	tlsConfig tls.ServerConfig
++	service   *hysteria2.Service[string]
+ }
+ 
+ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.Hysteria2InboundOptions) (adapter.Inbound, error) {
+@@ -113,7 +112,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
+ 	} else {
+ 		udpTimeout = C.UDPTimeout
+ 	}
+-	service, err := hysteria2.NewService[int](hysteria2.ServiceOptions{
++	service, err := hysteria2.NewService[string](hysteria2.ServiceOptions{
+ 		Context:               ctx,
+ 		Logger:                logger,
+ 		BrutalDebug:           options.BrutalDebug,
+@@ -129,17 +128,10 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	userList := make([]int, 0, len(options.Users))
+-	userNameList := make([]string, 0, len(options.Users))
+-	userPasswordList := make([]string, 0, len(options.Users))
+-	for index, user := range options.Users {
+-		userList = append(userList, index)
+-		userNameList = append(userNameList, user.Name)
+-		userPasswordList = append(userPasswordList, user.Password)
+-	}
+-	service.UpdateUsers(userList, userPasswordList)
+ 	inbound.service = service
+-	inbound.userNameList = userNameList
++	if err := inbound.UpdateUsers(options.Users); err != nil {
++		return nil, err
++	}
+ 	return inbound, nil
+ }
+ 
+@@ -155,8 +147,7 @@ func (h *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, source M.S
+ 	metadata.Source = source
+ 	metadata.Destination = destination
+ 	h.logger.InfoContext(ctx, "inbound connection from ", metadata.Source)
+-	userID, _ := auth.UserFromContext[int](ctx)
+-	if userName := h.userNameList[userID]; userName != "" {
++	if userName, _ := auth.UserFromContext[string](ctx); userName != "" {
+ 		metadata.User = userName
+ 		h.logger.InfoContext(ctx, "[", userName, "] inbound connection to ", metadata.Destination)
+ 	} else {
+@@ -177,8 +168,7 @@ func (h *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn,
+ 	metadata.Source = source
+ 	metadata.Destination = destination
+ 	h.logger.InfoContext(ctx, "inbound packet connection from ", metadata.Source)
+-	userID, _ := auth.UserFromContext[int](ctx)
+-	if userName := h.userNameList[userID]; userName != "" {
++	if userName, _ := auth.UserFromContext[string](ctx); userName != "" {
+ 		metadata.User = userName
+ 		h.logger.InfoContext(ctx, "[", userName, "] inbound packet connection to ", metadata.Destination)
+ 	} else {
+diff --git a/protocol/hysteria2/user.go b/protocol/hysteria2/user.go
+index ce1dd3c..2038dc8 100644
+--- a/protocol/hysteria2/user.go
++++ b/protocol/hysteria2/user.go
+@@ -5,15 +5,12 @@ import (
+ )
+ 
+ func (h *Inbound) UpdateUsers(users []option.Hysteria2User) error {
+-	userList := make([]int, 0, len(users))
+-	userNameList := make([]string, 0, len(users))
++	userList := make([]string, 0, len(users))
+ 	userPasswordList := make([]string, 0, len(users))
+-	for index, user := range users {
+-		userList = append(userList, index)
+-		userNameList = append(userNameList, user.Name)
++	for _, user := range users {
++		userList = append(userList, user.Name)
+ 		userPasswordList = append(userPasswordList, user.Password)
+ 	}
+ 	h.service.UpdateUsers(userList, userPasswordList)
+-	h.userNameList = userNameList
+ 	return nil
+ }
+diff --git a/protocol/tuic/inbound.go b/protocol/tuic/inbound.go
+index 600c7f9..1fdef31 100644
+--- a/protocol/tuic/inbound.go
++++ b/protocol/tuic/inbound.go
+@@ -16,25 +16,27 @@ import (
+ 	"github.com/sagernet/sing-quic/tuic"
+ 	"github.com/sagernet/sing/common"
+ 	"github.com/sagernet/sing/common/auth"
+-	E "github.com/sagernet/sing/common/exceptions"
+ 	M "github.com/sagernet/sing/common/metadata"
+ 	N "github.com/sagernet/sing/common/network"
+-
+-	"github.com/gofrs/uuid/v5"
+ )
+ 
+ func RegisterInbound(registry *inbound.Registry) {
+ 	inbound.Register[option.TUICInboundOptions](registry, C.TypeTUIC, NewInbound)
+ }
+ 
++// Keep the authenticated identity on the session across roster updates.
++type authenticatedUser struct {
++	name string
++	uuid [16]byte
++}
++
+ type Inbound struct {
+ 	inbound.Adapter
+-	router       adapter.ConnectionRouterEx
+-	logger       log.ContextLogger
+-	listener     *listener.Listener
+-	tlsConfig    tls.ServerConfig
+-	server       *tuic.Service[int]
+-	userNameList []string
++	router    adapter.ConnectionRouterEx
++	logger    log.ContextLogger
++	listener  *listener.Listener
++	tlsConfig tls.ServerConfig
++	server    *tuic.Service[authenticatedUser]
+ }
+ 
+ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TUICInboundOptions) (adapter.Inbound, error) {
+@@ -63,7 +65,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
+ 	} else {
+ 		udpTimeout = C.UDPTimeout
+ 	}
+-	service, err := tuic.NewService[int](tuic.ServiceOptions{
++	service, err := tuic.NewService[authenticatedUser](tuic.ServiceOptions{
+ 		Context:           ctx,
+ 		Logger:            logger,
+ 		TLSConfig:         tlsConfig,
+@@ -77,26 +79,10 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	var userList []int
+-	var userNameList []string
+-	var userUUIDList [][16]byte
+-	var userPasswordList []string
+-	for index, user := range options.Users {
+-		if user.UUID == "" {
+-			return nil, E.New("missing uuid for user ", index)
+-		}
+-		userUUID, err := uuid.FromString(user.UUID)
+-		if err != nil {
+-			return nil, E.Cause(err, "invalid uuid for user ", index)
+-		}
+-		userList = append(userList, index)
+-		userNameList = append(userNameList, user.Name)
+-		userUUIDList = append(userUUIDList, userUUID)
+-		userPasswordList = append(userPasswordList, user.Password)
+-	}
+-	service.UpdateUsers(userList, userUUIDList, userPasswordList)
+ 	inbound.server = service
+-	inbound.userNameList = userNameList
++	if err := inbound.UpdateUsers(options.Users); err != nil {
++		return nil, err
++	}
+ 	return inbound, nil
+ }
+ 
+@@ -112,8 +98,8 @@ func (h *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, source M.S
+ 	metadata.Source = source
+ 	metadata.Destination = destination
+ 	h.logger.InfoContext(ctx, "inbound connection from ", metadata.Source)
+-	userID, _ := auth.UserFromContext[int](ctx)
+-	if userName := h.userNameList[userID]; userName != "" {
++	user, _ := auth.UserFromContext[authenticatedUser](ctx)
++	if userName := user.name; userName != "" {
+ 		metadata.User = userName
+ 		h.logger.InfoContext(ctx, "[", userName, "] inbound connection to ", metadata.Destination)
+ 	} else {
+@@ -134,8 +120,8 @@ func (h *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn,
+ 	metadata.Source = source
+ 	metadata.Destination = destination
+ 	h.logger.InfoContext(ctx, "inbound packet connection from ", metadata.Source)
+-	userID, _ := auth.UserFromContext[int](ctx)
+-	if userName := h.userNameList[userID]; userName != "" {
++	user, _ := auth.UserFromContext[authenticatedUser](ctx)
++	if userName := user.name; userName != "" {
+ 		metadata.User = userName
+ 		h.logger.InfoContext(ctx, "[", userName, "] inbound packet connection to ", metadata.Destination)
+ 	} else {
+diff --git a/protocol/tuic/user.go b/protocol/tuic/user.go
+index f77755c..9fbf617 100644
+--- a/protocol/tuic/user.go
++++ b/protocol/tuic/user.go
+@@ -7,8 +7,7 @@ import (
+ )
+ 
+ func (h *Inbound) UpdateUsers(users []option.TUICUser) error {
+-	var userList []int
+-	var userNameList []string
++	var userList []authenticatedUser
+ 	var userUUIDList [][16]byte
+ 	var userPasswordList []string
+ 	for index, user := range users {
+@@ -19,12 +18,10 @@ func (h *Inbound) UpdateUsers(users []option.TUICUser) error {
+ 		if err != nil {
+ 			return exceptions.Cause(err, "invalid uuid for user ", index)
+ 		}
+-		userList = append(userList, index)
+-		userNameList = append(userNameList, user.Name)
++		userList = append(userList, authenticatedUser{name: user.Name, uuid: userUUID})
+ 		userUUIDList = append(userUUIDList, userUUID)
+ 		userPasswordList = append(userPasswordList, user.Password)
+ 	}
+ 	h.server.UpdateUsers(userList, userUUIDList, userPasswordList)
+-	h.userNameList = userNameList
+ 	return nil
+ }

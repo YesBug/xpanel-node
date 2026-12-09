@@ -1,0 +1,669 @@
+diff --git a/app/dispatcher/stats.go b/app/dispatcher/stats.go
+index 8fac019..c11cf06 100644
+--- a/app/dispatcher/stats.go
++++ b/app/dispatcher/stats.go
+@@ -12,8 +12,11 @@ type SizeStatWriter struct {
+ }
+ 
+ func (w *SizeStatWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+-	w.Counter.Add(int64(mb.Len()))
+-	return w.Writer.WriteMultiBuffer(mb)
++	n, err := buf.WriteMultiBufferCount(w.Writer, mb)
++	if n > 0 {
++		w.Counter.Add(n)
++	}
++	return err
+ }
+ 
+ func (w *SizeStatWriter) Close() error {
+diff --git a/app/dispatcher/stats_test.go b/app/dispatcher/stats_test.go
+index 6eca32a..375d937 100644
+--- a/app/dispatcher/stats_test.go
++++ b/app/dispatcher/stats_test.go
+@@ -1,11 +1,20 @@
+ package dispatcher_test
+ 
+ import (
++	"bytes"
++	"context"
++	"errors"
++	"io"
++	"net"
+ 	"testing"
+ 
+ 	. "github.com/xtls/xray-core/app/dispatcher"
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/proxy"
++	"github.com/xtls/xray-core/proxy/vless/encoding"
++	"github.com/xtls/xray-core/transport/internet/stat"
++	"github.com/xtls/xray-core/transport/pipe"
+ )
+ 
+ type TestCounter int64
+@@ -42,3 +51,136 @@ func TestStatsWriter(t *testing.T) {
+ 		t.Fatal("unexpected counter value. want 7, but got ", c.Value())
+ 	}
+ }
++
++func TestStatsWriterClosedPipe(t *testing.T) {
++	reader, sink := pipe.New()
++	defer reader.Interrupt()
++	var counter TestCounter
++	writer := &SizeStatWriter{Counter: &counter, Writer: sink}
++	if err := writer.WriteMultiBuffer(buf.MergeBytes(nil, []byte("accepted"))); err != nil {
++		t.Fatal(err)
++	}
++	mb, err := reader.ReadMultiBuffer()
++	if err != nil {
++		t.Fatal(err)
++	}
++	buf.ReleaseMulti(mb)
++	if err := sink.Close(); err != nil {
++		t.Fatal(err)
++	}
++	if err := writer.WriteMultiBuffer(buf.MergeBytes(nil, []byte("refused"))); !errors.Is(err, io.ErrClosedPipe) {
++		t.Fatalf("closed pipe returned %v", err)
++	}
++	if got := counter.Value(); got != 8 {
++		t.Fatalf("accepted 8 bytes before close, counted %d", got)
++	}
++}
++
++type shortSink struct{ remaining int }
++
++func (s *shortSink) Write(b []byte) (int, error) {
++	n := min(s.remaining, len(b))
++	s.remaining -= n
++	if n < len(b) {
++		return n, io.ErrClosedPipe
++	}
++	return n, nil
++}
++
++func TestStatsWriterPartialStream(t *testing.T) {
++	for _, buffered := range []bool{false, true} {
++		sink := &shortSink{remaining: buf.Size + 5}
++		var inner buf.Writer = buf.NewWriter(sink)
++		if buffered {
++			w := buf.NewBufferedWriter(inner)
++			if _, err := w.Write([]byte("hdr")); err != nil {
++				t.Fatal(err)
++			}
++			w.SetFlushNext()
++			sink.remaining += 3
++			inner = w
++		}
++		var counter TestCounter
++		w := &SizeStatWriter{Counter: &counter, Writer: inner}
++		data := buf.MergeBytes(nil, bytes.Repeat([]byte("x"), buf.Size+10))
++		if err := w.WriteMultiBuffer(data); !errors.Is(err, io.ErrClosedPipe) {
++			t.Fatalf("partial write: %v", err)
++		}
++		if got := counter.Value(); got != buf.Size+5 {
++			t.Fatalf("buffered=%v counted %d, want %d", buffered, got, buf.Size+5)
++		}
++	}
++}
++
++func TestStatsWriterUDPPayload(t *testing.T) {
++	for _, tc := range []struct{ wire, want int }{{1, 0}, {2, 0}, {5, 3}, {7, 4}, {10, 6}, {20, 9}} {
++		sink := &shortSink{remaining: tc.wire}
++		packets := encoding.NewMultiLengthPacketWriter(buf.NewWriter(sink))
++		var counter TestCounter
++		w := &SizeStatWriter{Counter: &counter, Writer: packets}
++		large := buf.New()
++		large.Extend(buf.Size)
++		mb := buf.MultiBuffer{large, buf.FromBytes([]byte("1234")), buf.FromBytes([]byte("56789"))}
++		err := w.WriteMultiBuffer(mb)
++		if (tc.wire < 13 && !errors.Is(err, io.ErrClosedPipe)) || (tc.wire >= 13 && err != nil) {
++			t.Fatalf("wire=%d error %v", tc.wire, err)
++		}
++		if got := counter.Value(); int(got) != tc.want {
++			t.Fatalf("wire=%d counted %d, want %d", tc.wire, got, tc.want)
++		}
++	}
++}
++
++func TestStatsWriterDiscardedOverflow(t *testing.T) {
++	reader, sink := pipe.New(pipe.WithSizeLimit(0), pipe.DiscardOverflow())
++	defer reader.Interrupt()
++	var counter TestCounter
++	w := &SizeStatWriter{Counter: &counter, Writer: sink}
++	for _, v := range []string{"123", "4567"} {
++		if err := w.WriteMultiBuffer(buf.MergeBytes(nil, []byte(v))); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if got := counter.Value(); got != 3 {
++		t.Fatalf("counted %d, want 3", got)
++	}
++}
++
++func TestStatsWriterVisionPartialPayload(t *testing.T) {
++	// With 16 bytes of UUID, a 5-byte header per padded frame and zero random padding,
++	// the two four-byte payloads occupy [21,25) and [30,34).
++	for _, tc := range []struct{ wire, want int }{{11, 0}, {23, 2}, {26, 4}, {32, 6}, {34, 8}} {
++		state := proxy.NewTrafficState(make([]byte, 16))
++		v := proxy.NewVisionWriter(buf.NewWriter(&shortSink{remaining: tc.wire}), state, false, context.Background(), nil, nil, []uint32{0, 1, 0, 1})
++		var c TestCounter
++		sw := &SizeStatWriter{Counter: &c, Writer: v}
++		err := sw.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("abcd")), buf.FromBytes([]byte("efgh"))})
++		if (tc.wire < 34 && !errors.Is(err, io.ErrClosedPipe)) || (tc.wire >= 34 && err != nil) {
++			t.Fatalf("wire=%d: %v", tc.wire, err)
++		}
++		if int(c.Value()) != tc.want {
++			t.Fatalf("wire=%d counted %d want %d", tc.wire, c.Value(), tc.want)
++		}
++	}
++}
++
++func TestStatsWriterVisionDirectPartial(t *testing.T) {
++	local, peer := net.Pipe()
++	defer local.Close()
++	defer peer.Close()
++	go func() { defer peer.Close(); _, _ = io.ReadFull(peer, make([]byte, 3)) }()
++	var user, transport TestCounter
++	connection := &stat.CounterConnection{Connection: local, WriteCounter: &transport}
++	state := proxy.NewTrafficState(make([]byte, 16))
++	state.Inbound.IsPadding = false
++	state.Inbound.DownlinkWriterDirectCopy = true
++	state.NumberOfPacketToFilter = 0
++	vision := proxy.NewVisionWriter(buf.Discard, state, false, context.Background(), connection, nil, nil)
++	sw := &SizeStatWriter{Counter: &user, Writer: vision}
++	if err := sw.WriteMultiBuffer(buf.MergeBytes(nil, []byte("abcdefg"))); err == nil {
++		t.Fatal("expected a partial write")
++	}
++	if user.Value() != 3 || transport.Value() != 3 {
++		t.Fatalf("user=%d transport=%d, want 3", user.Value(), transport.Value())
++	}
++}
+diff --git a/common/buf/io.go b/common/buf/io.go
+index 2e48d26..24a5548 100644
+--- a/common/buf/io.go
++++ b/common/buf/io.go
+@@ -36,9 +36,9 @@ type TimeoutWrapperReader struct {
+ 	err  error
+ 	done chan struct{}
+ 
+-	mu         sync.Mutex
+-	forcedErr  error
+-	hasForced  bool
++	mu        sync.Mutex
++	forcedErr error
++	hasForced bool
+ }
+ 
+ func (r *TimeoutWrapperReader) ReadMultiBuffer() (MultiBuffer, error) {
+@@ -124,24 +124,45 @@ type Writer interface {
+ 	WriteMultiBuffer(MultiBuffer) error
+ }
+ 
++// WriteMultiBufferCount returns the payload bytes accepted by a writer, including
++// partial stream writes. Writers that cannot report partial progress confirm a
++// batch only on success. Capture the length before handing over buffer ownership.
++func WriteMultiBufferCount(w Writer, mb MultiBuffer) (int64, error) {
++	if counted, ok := w.(interface {
++		WriteMultiBufferCount(MultiBuffer) (int64, error)
++	}); ok {
++		return counted.WriteMultiBufferCount(mb)
++	}
++	size := int64(mb.Len())
++	if err := w.WriteMultiBuffer(mb); err != nil {
++		return 0, err
++	}
++	return size, nil
++}
++
+ // WriteAllBytes ensures all bytes are written into the given writer.
+ func WriteAllBytes(writer io.Writer, payload []byte, c stats.Counter) error {
+-	wc := 0
+-	defer func() {
+-		if c != nil {
+-			c.Add(int64(wc))
+-		}
+-	}()
++	n, err := writeAllBytes(writer, payload)
++	if c != nil {
++		c.Add(n)
++	}
++	return err
++}
+ 
++func writeAllBytes(writer io.Writer, payload []byte) (int64, error) {
++	var written int64
+ 	for len(payload) > 0 {
+ 		n, err := writer.Write(payload)
+-		wc += n
++		written += int64(n)
+ 		if err != nil {
+-			return err
++			return written, err
++		}
++		if n == 0 {
++			return written, io.ErrShortWrite
+ 		}
+ 		payload = payload[n:]
+ 	}
+-	return nil
++	return written, nil
+ }
+ 
+ func isPacketReader(reader io.Reader) bool {
+diff --git a/common/buf/writer.go b/common/buf/writer.go
+index 6ff8a6b..d1b96e8 100644
+--- a/common/buf/writer.go
++++ b/common/buf/writer.go
+@@ -20,15 +20,28 @@ type BufferToBytesWriter struct {
+ 
+ // WriteMultiBuffer implements Writer. This method takes ownership of the given buffer.
+ func (w *BufferToBytesWriter) WriteMultiBuffer(mb MultiBuffer) error {
++	_, err := w.WriteMultiBufferCount(mb)
++	return err
++}
++
++func (w *BufferToBytesWriter) WriteMultiBufferCount(mb MultiBuffer) (int64, error) {
++	var written int64
++	defer func() {
++		if w.counter != nil {
++			w.counter.Add(written)
++		}
++	}()
+ 	defer ReleaseMulti(mb)
+ 
+ 	size := mb.Len()
+ 	if size == 0 {
+-		return nil
++		return 0, nil
+ 	}
+ 
+ 	if len(mb) == 1 {
+-		return WriteAllBytes(w.Writer, mb[0].Bytes(), w.counter)
++		var err error
++		written, err = writeAllBytes(w.Writer, mb[0].Bytes())
++		return written, err
+ 	}
+ 
+ 	if cap(w.cache) < len(mb) {
+@@ -47,22 +60,19 @@ func (w *BufferToBytesWriter) WriteMultiBuffer(mb MultiBuffer) error {
+ 	}()
+ 
+ 	nb := net.Buffers(bs)
+-	wc := int64(0)
+-	defer func() {
+-		if w.counter != nil {
+-			w.counter.Add(wc)
+-		}
+-	}()
+ 	for size > 0 {
+ 		n, err := nb.WriteTo(w.Writer)
+-		wc += n
++		written += n
+ 		if err != nil {
+-			return err
++			return written, err
++		}
++		if n == 0 {
++			return written, io.ErrShortWrite
+ 		}
+ 		size -= int32(n)
+ 	}
+ 
+-	return nil
++	return written, nil
+ }
+ 
+ // ReadFrom implements io.ReaderFrom.
+@@ -134,41 +144,45 @@ func (w *BufferedWriter) Write(b []byte) (int, error) {
+ 
+ // WriteMultiBuffer implements Writer. It takes ownership of the given MultiBuffer.
+ func (w *BufferedWriter) WriteMultiBuffer(b MultiBuffer) error {
++	_, err := w.WriteMultiBufferCount(b)
++	return err
++}
++
++func (w *BufferedWriter) WriteMultiBufferCount(b MultiBuffer) (int64, error) {
+ 	if b.IsEmpty() {
+-		return nil
++		return 0, nil
+ 	}
+-
+ 	w.Lock()
+ 	defer w.Unlock()
+-
+ 	if !w.buffered {
+-		return w.writer.WriteMultiBuffer(b)
+-	}
+-
+-	reader := MultiBufferContainer{
+-		MultiBuffer: b,
++		return WriteMultiBufferCount(w.writer, b)
+ 	}
++	reader := MultiBufferContainer{MultiBuffer: b}
+ 	defer reader.Close()
+-
++	var accepted int64
++	// The initial buffer may already contain a protocol header or older payload.
++	prior := int64(w.buffer.Len())
+ 	for !reader.MultiBuffer.IsEmpty() {
+ 		if w.buffer == nil {
+ 			w.buffer = New()
+ 		}
+ 		common.Must2(w.buffer.ReadFrom(&reader))
+ 		if w.buffer.IsFull() {
+-			if err := w.flushInternal(); err != nil {
+-				return err
++			n, err := w.flushCount()
++			accepted += max(n-prior, 0)
++			if err != nil {
++				return accepted, err
+ 			}
++			prior = 0
+ 		}
+ 	}
+-
+ 	if w.flushNext {
+ 		w.buffered = false
+ 		w.flushNext = false
+-		return w.flushInternal()
++		n, err := w.flushCount()
++		return accepted + max(n-prior, 0), err
+ 	}
+-
+-	return nil
++	return accepted + int64(w.buffer.Len()) - prior, nil
+ }
+ 
+ // Flush flushes buffered content into underlying writer.
+@@ -180,20 +194,17 @@ func (w *BufferedWriter) Flush() error {
+ }
+ 
+ func (w *BufferedWriter) flushInternal() error {
++	_, err := w.flushCount()
++	return err
++}
++
++func (w *BufferedWriter) flushCount() (int64, error) {
+ 	if w.buffer.IsEmpty() {
+-		return nil
++		return 0, nil
+ 	}
+-
+ 	b := w.buffer
+ 	w.buffer = nil
+-
+-	if writer, ok := w.writer.(io.Writer); ok {
+-		err := WriteAllBytes(writer, b.Bytes(), nil)
+-		b.Release()
+-		return err
+-	}
+-
+-	return w.writer.WriteMultiBuffer(MultiBuffer{b})
++	return WriteMultiBufferCount(w.writer, MultiBuffer{b})
+ }
+ 
+ // SetBuffered sets whether the internal buffer is used. If set to false, Flush() will be called to clear the buffer.
+@@ -241,11 +252,26 @@ type SequentialWriter struct {
+ 
+ // WriteMultiBuffer implements Writer.
+ func (w *SequentialWriter) WriteMultiBuffer(mb MultiBuffer) error {
+-	mb, err := WriteMultiBuffer(w.Writer, mb)
+-	ReleaseMulti(mb)
++	_, err := w.WriteMultiBufferCount(mb)
+ 	return err
+ }
+ 
++func (w *SequentialWriter) WriteMultiBufferCount(mb MultiBuffer) (int64, error) {
++	defer ReleaseMulti(mb)
++	var written int64
++	for _, b := range mb {
++		n, err := w.Writer.Write(b.Bytes())
++		written += int64(n)
++		if err != nil {
++			return written, err
++		}
++		if int32(n) != b.Len() {
++			return written, io.ErrShortWrite
++		}
++	}
++	return written, nil
++}
++
+ type noOpWriter byte
+ 
+ func (noOpWriter) WriteMultiBuffer(b MultiBuffer) error {
+diff --git a/proxy/proxy.go b/proxy/proxy.go
+index ee7e89e..b03cbb4 100644
+--- a/proxy/proxy.go
++++ b/proxy/proxy.go
+@@ -320,6 +320,11 @@ func NewVisionWriter(writer buf.Writer, trafficState *TrafficState, isUplink boo
+ }
+ 
+ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
++	_, err := w.WriteMultiBufferCount(mb)
++	return err
++}
++
++func (w *VisionWriter) WriteMultiBufferCount(mb buf.MultiBuffer) (int64, error) {
+ 	var isPadding *bool
+ 	var switchToDirectCopy *bool
+ 	var spliceReadyInbound *session.Inbound
+@@ -345,20 +350,33 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+ 		w.directWriteCounter = writerCounter
+ 		*switchToDirectCopy = false
+ 	}
+-	if !mb.IsEmpty() && w.directWriteCounter != nil {
+-		w.directWriteCounter.Add(int64(mb.Len()))
+-	}
+ 
+ 	if w.trafficState.NumberOfPacketToFilter > 0 {
+ 		XtlsFilterTls(mb, w.trafficState, w.ctx)
+ 	}
+ 
+-	if *isPadding {
++	// While padding, remember which part of the encoded stream belongs to
++	// the subscriber. A failed write can end in a header, payload or padding.
++	type span struct{ start, end int64 }
++	var ranges []span
++	var wireSize, payloadSize int64
++	padded := *isPadding
++	if padded {
+ 		if len(mb) == 1 && mb[0] == nil {
+ 			mb[0] = XtlsPadding(nil, CommandPaddingContinue, &w.writeOnceUserUUID, true, w.ctx, w.testseed) // we do a long padding to hide vless header
+ 		} else {
+ 			isComplete := IsCompleteRecord(mb)
+ 			mb = ReshapeMultiBuffer(w.ctx, mb)
++			ranges = make([]span, 0, len(mb))
++			pad := func(b *buf.Buffer, command byte, long bool) *buf.Buffer {
++				start := wireSize + int64(len(w.writeOnceUserUUID)) + 5
++				size := int64(b.Len())
++				frame := XtlsPadding(b, command, &w.writeOnceUserUUID, long, w.ctx, w.testseed)
++				ranges = append(ranges, span{start, start + size})
++				payloadSize += size
++				wireSize += int64(frame.Len())
++				return frame
++			}
+ 			longPadding := w.trafficState.IsTLS
+ 			for i, b := range mb {
+ 				if w.trafficState.IsTLS && b.Len() >= 6 && bytes.Equal(TlsApplicationDataStart, b.BytesTo(3)) && isComplete {
+@@ -372,13 +390,18 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+ 							command = CommandPaddingDirect
+ 						}
+ 					}
+-					mb[i] = XtlsPadding(b, command, &w.writeOnceUserUUID, true, w.ctx, w.testseed)
++					mb[i] = pad(b, command, true)
+ 					*isPadding = false // padding going to end
+ 					longPadding = false
+ 					continue
+ 				} else if !w.trafficState.IsTLS12orAbove && w.trafficState.NumberOfPacketToFilter <= 1 { // For compatibility with earlier vision receiver, we finish padding 1 packet early
+ 					*isPadding = false
+-					mb[i] = XtlsPadding(b, CommandPaddingEnd, &w.writeOnceUserUUID, longPadding, w.ctx, w.testseed)
++					mb[i] = pad(b, CommandPaddingEnd, longPadding)
++					if size := int64(mb[i+1:].Len()); size > 0 {
++						ranges = append(ranges, span{wireSize, wireSize + size})
++						payloadSize += size
++						wireSize += size
++					}
+ 					break
+ 				}
+ 				var command byte = CommandPaddingContinue
+@@ -388,19 +411,36 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+ 						command = CommandPaddingDirect
+ 					}
+ 				}
+-				mb[i] = XtlsPadding(b, command, &w.writeOnceUserUUID, longPadding, w.ctx, w.testseed)
++				mb[i] = pad(b, command, longPadding)
++			}
++		}
++	}
++	written, err := buf.WriteMultiBufferCount(w.Writer, mb)
++	accepted := written
++	if padded {
++		accepted = payloadSize
++		if written < wireSize {
++			accepted = 0
++			for _, r := range ranges {
++				if written <= r.start {
++					break
++				}
++				accepted += min(written, r.end) - r.start
+ 			}
+ 		}
+ 	}
+-	if err := w.Writer.WriteMultiBuffer(mb); err != nil {
+-		return err
++	if w.directWriteCounter != nil && accepted > 0 {
++		w.directWriteCounter.Add(accepted)
++	}
++	if err != nil {
++		return accepted, err
+ 	}
+ 	if spliceReadyInbound != nil && spliceReadyInbound.CanSpliceCopy == 2 {
+ 		// Enable splice only after this write has completed to avoid racing
+ 		// concurrent direct writes to the same TCP connection.
+ 		spliceReadyInbound.CanSpliceCopy = 1
+ 	}
+-	return nil
++	return accepted, nil
+ }
+ 
+ // IsCompleteRecord Is complete tls data record
+diff --git a/proxy/vless/encoding/addons.go b/proxy/vless/encoding/addons.go
+index 724de77..de521fc 100644
+--- a/proxy/vless/encoding/addons.go
++++ b/proxy/vless/encoding/addons.go
+@@ -95,7 +95,13 @@ type MultiLengthPacketWriter struct {
+ }
+ 
+ func (w *MultiLengthPacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
++	_, err := w.WriteMultiBufferCount(mb)
++	return err
++}
++
++func (w *MultiLengthPacketWriter) WriteMultiBufferCount(mb buf.MultiBuffer) (int64, error) {
+ 	defer buf.ReleaseMulti(mb)
++	var payloadSize int64
+ 	mb2Write := make(buf.MultiBuffer, 0, len(mb)+1)
+ 	for _, b := range mb {
+ 		length := b.Len()
+@@ -116,11 +122,32 @@ func (w *MultiLengthPacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+ 			continue
+ 		}
+ 		mb2Write = append(mb2Write, eb)
++		payloadSize += int64(length)
+ 	}
+ 	if mb2Write.IsEmpty() {
+-		return nil
++		return 0, nil
++	}
++	frames := int64(len(mb2Write))
++	wire, err := buf.WriteMultiBufferCount(w.Writer, mb2Write)
++	if wire == payloadSize+2*frames {
++		return payloadSize, err
++	}
++	// Convert the accepted encoded prefix to payload bytes. The original
++	// packets are still owned here; the encoded buffers have been consumed.
++	var payload int64
++	for _, b := range mb {
++		size := int64(b.Len())
++		if size == 0 || size+2 > buf.Size {
++			continue
++		}
++		if wire <= 2 {
++			break
++		}
++		n := min(wire-2, size)
++		payload += n
++		wire -= n + 2
+ 	}
+-	return w.Writer.WriteMultiBuffer(mb2Write)
++	return payload, err
+ }
+ 
+ func NewLengthPacketWriter(writer io.Writer) *LengthPacketWriter {
+diff --git a/transport/pipe/impl.go b/transport/pipe/impl.go
+index 8117290..c2ff7c4 100644
+--- a/transport/pipe/impl.go
++++ b/transport/pipe/impl.go
+@@ -141,35 +141,36 @@ func (p *pipe) writeMultiBufferInternal(mb buf.MultiBuffer) error {
+ 	return nil
+ }
+ 
+-func (p *pipe) WriteMultiBuffer(mb buf.MultiBuffer) error {
+-	if mb.IsEmpty() {
+-		return nil
++func (p *pipe) writeMultiBufferCount(mb buf.MultiBuffer) (int64, error) {
++	size := int64(mb.Len())
++	if size == 0 {
++		return 0, nil
+ 	}
+ 
+ 	for {
+ 		err := p.writeMultiBufferInternal(mb)
+ 		if err == nil {
+ 			p.readSignal.Signal()
+-			return nil
++			return size, nil
+ 		}
+ 
+ 		if err == errBufferFull {
+ 			if p.option.discardOverflow {
+ 				buf.ReleaseMulti(mb)
+-				return nil
++				return 0, nil
+ 			}
+ 			select {
+ 			case <-p.writeSignal.Wait():
+ 				continue
+ 			case <-p.done.Wait():
+ 				buf.ReleaseMulti(mb)
+-				return io.ErrClosedPipe
++				return 0, io.ErrClosedPipe
+ 			}
+ 		}
+ 
+ 		buf.ReleaseMulti(mb)
+ 		p.readSignal.Signal()
+-		return err
++		return 0, err
+ 	}
+ }
+ 
+diff --git a/transport/pipe/writer.go b/transport/pipe/writer.go
+index 4ba26cc..118a670 100644
+--- a/transport/pipe/writer.go
++++ b/transport/pipe/writer.go
+@@ -11,7 +11,12 @@ type Writer struct {
+ 
+ // WriteMultiBuffer implements buf.Writer.
+ func (w *Writer) WriteMultiBuffer(mb buf.MultiBuffer) error {
+-	return w.pipe.WriteMultiBuffer(mb)
++	_, err := w.WriteMultiBufferCount(mb)
++	return err
++}
++
++func (w *Writer) WriteMultiBufferCount(mb buf.MultiBuffer) (int64, error) {
++	return w.pipe.writeMultiBufferCount(mb)
+ }
+ 
+ // Close implements io.Closer. After the pipe is closed, writing to the pipe will return io.ErrClosedPipe, while reading will return io.EOF.

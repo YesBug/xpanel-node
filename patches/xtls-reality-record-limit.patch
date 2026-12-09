@@ -1,0 +1,12 @@
+diff --git a/tls.go b/tls.go
+--- a/tls.go
++++ b/tls.go
+@@ -137,7 +137,7 @@
+ }
+ 
+ var (
+-	size  = 8192
++	size  = 17 * 1024
+ 	empty = make([]byte, size)
+ 	types = [7]string{
+ 		"Server Hello",

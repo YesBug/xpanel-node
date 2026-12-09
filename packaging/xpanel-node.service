@@ -1,0 +1,17 @@
+[Unit]
+Description=xpanel-node
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/etc/xpanel-node
+EnvironmentFile=-/etc/xpanel-node/credentials.env
+ExecStart=/usr/local/bin/xpanel-node -c /etc/xpanel-node/config.yml
+Restart=always
+RestartSec=5
+LimitNOFILE=1048576
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

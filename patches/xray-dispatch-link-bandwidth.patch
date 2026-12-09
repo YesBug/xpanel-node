@@ -1,0 +1,173 @@
+diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
+index 7068737..5733f22 100644
+--- a/app/dispatcher/default.go
++++ b/app/dispatcher/default.go
+@@ -205,7 +205,8 @@ func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager st
+ 		user = sessionInbound.User
+ 	}
+ 
+-	link.Reader = &buf.TimeoutWrapperReader{Reader: link.Reader}
++	reader := &buf.TimeoutWrapperReader{Reader: link.Reader}
++	link.Reader = reader
+ 
+ 	var bandwidthManager bandwidth.Manager
+ 	if feat := core.MustFromContext(ctx).GetFeature(bandwidth.ManagerType()); feat != nil {
+@@ -216,7 +217,7 @@ func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager st
+ 		if p.Stats.UserUplink {
+ 			name := "user>>>" + user.Email + ">>>traffic>>>uplink"
+ 			if c, _ := stats.GetOrRegisterCounter(statsManager, name); c != nil {
+-				link.Reader.(*buf.TimeoutWrapperReader).Counter = c
++				reader.Counter = c
+ 			}
+ 		}
+ 		if p.Stats.UserDownlink {
+@@ -228,7 +229,12 @@ func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager st
+ 				}
+ 			}
+ 		}
+-		link.Writer = applyBandwidthLimit(ctx, link.Writer, bandwidthManager, user)
++		if bandwidthManager != nil {
++			if lim := bandwidthManager.GetUserLimiter(user.Email); lim != nil {
++				reader.Reader = &rateLimitReader{Reader: reader.Reader, limiter: lim, ctx: ctx}
++				link.Writer = &RateLimitWriter{Writer: link.Writer, Limiter: lim, Context: ctx}
++			}
++		}
+ 		if p.Stats.UserOnline {
+ 			name := "user>>>" + user.Email + ">>>online"
+ 			if om, _ := stats.GetOrRegisterOnlineMap(statsManager, name); om != nil {
+diff --git a/app/dispatcher/ratelimit.go b/app/dispatcher/ratelimit.go
+index a1671f5..3bb309c 100644
+--- a/app/dispatcher/ratelimit.go
++++ b/app/dispatcher/ratelimit.go
+@@ -20,7 +20,7 @@ func (w *RateLimitWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+ 		if ctx == nil {
+ 			ctx = context.Background()
+ 		}
+-		if err := w.Limiter.WaitN(ctx, int(mb.Len())); err != nil {
++		if err := waitBytes(ctx, w.Limiter, int(mb.Len())); err != nil {
+ 			buf.ReleaseMulti(mb)
+ 			return err
+ 		}
+@@ -30,3 +30,36 @@ func (w *RateLimitWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+ 
+ func (w *RateLimitWriter) Close() error { return common.Close(w.Writer) }
+ func (w *RateLimitWriter) Interrupt()   { common.Interrupt(w.Writer) }
++
++// DispatchLink carries uploads on its reader and downloads on its writer.
++// Keep this reader inside TimeoutWrapperReader so sniffing and counters also
++// see the throttled reads.
++type rateLimitReader struct {
++	buf.Reader
++	limiter *rate.Limiter
++	ctx     context.Context
++}
++
++func (r *rateLimitReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
++	mb, err := r.Reader.ReadMultiBuffer()
++	if waitErr := waitBytes(r.ctx, r.limiter, int(mb.Len())); waitErr != nil {
++		buf.ReleaseMulti(mb)
++		return nil, waitErr
++	}
++	return mb, err
++}
++
++// Xray can aggregate more than one burst into a MultiBuffer.
++func waitBytes(ctx context.Context, lim *rate.Limiter, n int) error {
++	for n > 0 {
++		chunk := min(n, lim.Burst())
++		if chunk <= 0 {
++			return lim.WaitN(ctx, n)
++		}
++		if err := lim.WaitN(ctx, chunk); err != nil {
++			return err
++		}
++		n -= chunk
++	}
++	return nil
++}
+diff --git a/app/dispatcher/uplink_limit_test.go b/app/dispatcher/uplink_limit_test.go
+new file mode 100644
+index 0000000..a2c0a54
+--- /dev/null
++++ b/app/dispatcher/uplink_limit_test.go
+@@ -0,0 +1,65 @@
++package dispatcher
++
++import (
++	"context"
++	"io"
++	"testing"
++
++	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/common/protocol"
++	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/core"
++	"github.com/xtls/xray-core/features/bandwidth"
++	"github.com/xtls/xray-core/features/policy"
++	"github.com/xtls/xray-core/features/stats"
++	"github.com/xtls/xray-core/transport"
++	"golang.org/x/time/rate"
++)
++
++type finalUploadChunk struct{}
++
++func (finalUploadChunk) ReadMultiBuffer() (buf.MultiBuffer, error) {
++	b := buf.New()
++	b.Extend(16)
++	return buf.MultiBuffer{b}, io.EOF
++}
++
++func TestUploadLimiterSplitsBurstsAndPreservesFinalRead(t *testing.T) {
++	lim := rate.NewLimiter(10000, 4)
++	reader := &rateLimitReader{Reader: finalUploadChunk{}, ctx: context.Background(), limiter: lim}
++	mb, err := reader.ReadMultiBuffer()
++	defer buf.ReleaseMulti(mb)
++	if err != io.EOF || mb.Len() != 16 {
++		t.Fatalf("got %d bytes and %v, want final 16 bytes and EOF", mb.Len(), err)
++	}
++	ctx, cancel := context.WithCancel(context.Background())
++	cancel()
++	reader.ctx = ctx
++	mb, err = reader.ReadMultiBuffer()
++	if err != context.Canceled || mb.Len() != 0 {
++		t.Fatalf("got %d bytes and %v after cancellation", mb.Len(), err)
++	}
++}
++
++func TestDispatchLinkUsesSharedLimiterForUploadAndDownload(t *testing.T) {
++	inst := new(core.Instance)
++	manager := bandwidth.New()
++	lim := rate.NewLimiter(10000, 256)
++	manager.SetUserLimiter("limited", lim)
++	if err := inst.AddFeature(manager); err != nil {
++		t.Fatal(err)
++	}
++	ctx := context.WithValue(context.Background(), core.XrayKey(1), inst)
++	ctx = session.ContextWithInbound(ctx, &session.Inbound{User: &protocol.MemoryUser{Email: "limited"}})
++	link := &transport.Link{Reader: stubReader{}, Writer: &stubWriter{}}
++	WrapLink(ctx, policy.DefaultManager{}, stats.NoopManager{}, link)
++	reader := link.Reader.(*buf.TimeoutWrapperReader)
++	upload, ok := reader.Reader.(*rateLimitReader)
++	if !ok || upload.limiter != lim {
++		t.Fatal("upload is missing the user's limiter")
++	}
++	download, ok := link.Writer.(*RateLimitWriter)
++	if !ok || download.Limiter != lim {
++		t.Fatal("download is missing the user's limiter")
++	}
++}
+diff --git a/proxy/proxy.go b/proxy/proxy.go
+index dbd81d6..ee7e89e 100644
+--- a/proxy/proxy.go
++++ b/proxy/proxy.go
+@@ -719,6 +719,10 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
+ 	readerConn, readCounter, _ := UnwrapRawConn(readerConn)
+ 	writerConn, _, writeCounter := UnwrapRawConn(writerConn)
+ 	reader := buf.NewReader(readerConn)
++	// Kernel splice would skip the per-user writer and its traffic counters.
++	if _, limited := writer.(*dispatcher.RateLimitWriter); limited {
++		return readV(ctx, reader, writer, timer, readCounter)
++	}
+ 	if runtime.GOOS != "linux" && runtime.GOOS != "android" {
+ 		return readV(ctx, reader, writer, timer, readCounter)
+ 	}

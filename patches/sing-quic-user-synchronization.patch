@@ -1,0 +1,104 @@
+diff --git a/hysteria/service.go b/hysteria/service.go
+index 7272f93..accf637 100644
+--- a/hysteria/service.go
++++ b/hysteria/service.go
+@@ -58,6 +58,7 @@ type Service[U comparable] struct {
+ 	xplusPassword string
+ 	tlsConfig     aTLS.ServerConfig
+ 	quicConfig    *quic.Config
++	usersMu       sync.RWMutex
+ 	userMap       map[string]U
+ 	udpDisabled   bool
+ 	udpTimeout    time.Duration
+@@ -122,7 +123,9 @@ func (s *Service[U]) UpdateUsers(userList []U, passwordList []string) {
+ 	for i, user := range userList {
+ 		userMap[passwordList[i]] = user
+ 	}
++	s.usersMu.Lock()
+ 	s.userMap = userMap
++	s.usersMu.Unlock()
+ }
+ 
+ func (s *Service[U]) Start(conn net.PacketConn) error {
+@@ -192,7 +195,9 @@ func (s *serverSession[U]) handleConnection() {
+ 		s.closeWithError0(ErrorCodeProtocolError, E.Cause(err, "read client hello"))
+ 		return
+ 	}
++	s.usersMu.RLock()
+ 	user, loaded := s.userMap[clientHello.Auth]
++	s.usersMu.RUnlock()
+ 	if !loaded {
+ 		WriteServerHello(controlStream, ServerHello{
+ 			OK:      false,
+diff --git a/hysteria2/service.go b/hysteria2/service.go
+index f8db1a9..89267cc 100644
+--- a/hysteria2/service.go
++++ b/hysteria2/service.go
+@@ -61,6 +61,7 @@ type Service[U comparable] struct {
+ 	salamanderPassword    string
+ 	tlsConfig             aTLS.ServerConfig
+ 	quicConfig            *quic.Config
++	usersMu               sync.RWMutex
+ 	userMap               map[string]U
+ 	udpDisabled           bool
+ 	udpTimeout            time.Duration
+@@ -111,7 +112,9 @@ func (s *Service[U]) UpdateUsers(userList []U, passwordList []string) {
+ 	for i, user := range userList {
+ 		userMap[passwordList[i]] = user
+ 	}
++	s.usersMu.Lock()
+ 	s.userMap = userMap
++	s.usersMu.Unlock()
+ }
+ 
+ func (s *Service[U]) Start(conn net.PacketConn) error {
+@@ -193,7 +196,9 @@ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 			return
+ 		}
+ 		request := protocol.AuthRequestFromHeader(r.Header)
++		s.usersMu.RLock()
+ 		user, loaded := s.userMap[request.Auth]
++		s.usersMu.RUnlock()
+ 		if !loaded {
+ 			s.masqueradeHandler.ServeHTTP(w, r)
+ 			return
+diff --git a/tuic/service.go b/tuic/service.go
+index 165169c..c2a2fd5 100644
+--- a/tuic/service.go
++++ b/tuic/service.go
+@@ -49,6 +49,7 @@ type Service[U comparable] struct {
+ 	tlsConfig         aTLS.ServerConfig
+ 	heartbeat         time.Duration
+ 	quicConfig        *quic.Config
++	usersMu           sync.RWMutex
+ 	userMap           map[[16]byte]U
+ 	passwordMap       map[U]string
+ 	congestionControl string
+@@ -102,8 +103,10 @@ func (s *Service[U]) UpdateUsers(userList []U, uuidList [][16]byte, passwordList
+ 		userMap[uuidList[index]] = userList[index]
+ 		passwordMap[userList[index]] = passwordList[index]
+ 	}
++	s.usersMu.Lock()
+ 	s.userMap = userMap
+ 	s.passwordMap = passwordMap
++	s.usersMu.Unlock()
+ }
+ 
+ func (s *Service[U]) Start(conn net.PacketConn) error {
+@@ -243,12 +246,15 @@ func (s *serverSession[U]) handleUniStream(stream *quic.ReceiveStream) error {
+ 		}
+ 		var userUUID [16]byte
+ 		copy(userUUID[:], buffer.Range(2, 2+16))
++		s.usersMu.RLock()
+ 		user, loaded := s.userMap[userUUID]
++		password := s.passwordMap[user]
++		s.usersMu.RUnlock()
+ 		if !loaded {
+ 			return E.New("authentication: unknown user ", uuid.UUID(userUUID))
+ 		}
+ 		handshakeState := s.quicConn.ConnectionState()
+-		tuicToken, err := handshakeState.TLS.ExportKeyingMaterial(string(userUUID[:]), []byte(s.passwordMap[user]), 32)
++		tuicToken, err := handshakeState.TLS.ExportKeyingMaterial(string(userUUID[:]), []byte(password), 32)
+ 		if err != nil {
+ 			return E.Cause(err, "authentication: export keying material")
+ 		}

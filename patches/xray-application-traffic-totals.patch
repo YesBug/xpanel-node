@@ -1,0 +1,42 @@
+diff --git a/app/stats/counter.go b/app/stats/counter.go
+index f8373ee..1b0ce9f 100644
+--- a/app/stats/counter.go
++++ b/app/stats/counter.go
+@@ -7,0 +8 @@ type Counter struct {
++	total *atomic.Int64
+@@ -21,0 +23,3 @@ func (c *Counter) Add(delta int64) int64 {
++	if c.total != nil {
++		c.total.Add(delta)
++	}
+diff --git a/app/stats/stats.go b/app/stats/stats.go
+index fc12fa2..0e86050 100644
+--- a/app/stats/stats.go
++++ b/app/stats/stats.go
+@@ -5,0 +6 @@ import (
++	"sync/atomic"
+@@ -14,5 +15,14 @@ type Manager struct {
+-	access    sync.RWMutex
+-	counters  map[string]*Counter
+-	onlineMap map[string]*OnlineMap
+-	channels  map[string]*Channel
+-	running   bool
++	counterTotal func(string) *atomic.Int64
++	access       sync.RWMutex
++	counters     map[string]*Counter
++	onlineMap    map[string]*OnlineMap
++	channels     map[string]*Channel
++	running      bool
++}
++
++type counterTotalKey struct{}
++
++// WithCounterTotals mirrors additions for selected counters into totals owned by
++// the caller. Reading or resetting a manager-local counter leaves the total intact.
++func WithCounterTotals(ctx context.Context, lookup func(string) *atomic.Int64) context.Context {
++	return context.WithValue(ctx, counterTotalKey{}, lookup)
+@@ -28,0 +39 @@ func NewManager(ctx context.Context, config *Config) (*Manager, error) {
++	m.counterTotal, _ = ctx.Value(counterTotalKey{}).(func(string) *atomic.Int64)
+@@ -46,0 +58,3 @@ func (m *Manager) RegisterCounter(name string) (stats.Counter, error) {
++	if m.counterTotal != nil {
++		c.total = m.counterTotal(name)
++	}

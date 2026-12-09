@@ -1,0 +1,12 @@
+diff --git a/reality.go b/reality.go
+--- a/reality.go
++++ b/reality.go
+@@ -69,7 +69,7 @@
+ 	return nil
+ }
+ 
+-const realitySize uint16 = 8192
++const realitySize uint16 = 16384
+ 
+ var realityTypes = [7]string{
+ 	"Server Hello",
